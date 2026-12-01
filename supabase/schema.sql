@@ -15,7 +15,7 @@ create policy "Members can read own membership"
   using (user_id = auth.uid());
 
 create table if not exists public.planner_records (
-  record_type text not null,
+  record_type text not null check (record_type in ('task', 'attendance', 'issue', 'kpi', 'equipment', 'event', 'game')),
   record_id text not null,
   data jsonb not null,
   updated_by uuid not null default auth.uid() references auth.users (id),
@@ -45,7 +45,7 @@ create policy "Team members can add planner records"
   with check (exists (
     select 1 from public.team_members
     where team_members.user_id = auth.uid()
-  ));
+  ) and updated_by = auth.uid());
 
 create policy "Team members can update planner records"
   on public.planner_records for update
@@ -57,7 +57,7 @@ create policy "Team members can update planner records"
   with check (exists (
     select 1 from public.team_members
     where team_members.user_id = auth.uid()
-  ));
+  ) and updated_by = auth.uid());
 
 create policy "Team members can delete planner records"
   on public.planner_records for delete
