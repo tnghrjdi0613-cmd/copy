@@ -103,6 +103,14 @@
     .stone.white::after { background: #fff; }
     .toast { position: fixed; right: 24px; bottom: 24px; z-index: 3; padding: 12px 16px; border-radius: 9px; background: #17233c; color: white; font-size: 12px; box-shadow: 0 8px 24px #17233c33; }
     .hidden { display: none !important; }
+    .auth-panel { max-width: 440px; margin: 8vh auto; }
+    .auth-panel h1 { margin-bottom: 10px; }
+    .auth-panel p { color: var(--muted); font-size: 12px; line-height: 1.7; }
+    .auth-form { display: grid; gap: 12px; margin-top: 20px; }
+    .auth-form label { display: grid; gap: 6px; color: #64708a; font-size: 11px; font-weight: 700; }
+    .auth-message { padding: 11px 12px; border-radius: 8px; background: #eef0ff; color: #5368e8; font-size: 11px; line-height: 1.6; }
+    .sync-status { color: #64708a; font-size: 10px; }
+    .sync-status::before { content: ""; display: inline-block; width: 7px; height: 7px; margin-right: 5px; border-radius: 50%; background: #18a889; }
     @media (max-width: 980px) {
       .shell { grid-template-columns: 205px minmax(0, 1fr); }
       .content { padding: 27px 22px 40px; }
@@ -129,6 +137,7 @@
       .attendance-box { align-items: flex-start; flex-direction: column; }
       .calendar > div { min-height: 62px; padding: 5px; }
       .board { padding: 6px; }
+      #user-label { display: none; }
     }
   </style>
 </head>
@@ -147,17 +156,19 @@
         <button data-page="calendar"><span class="nav-icon">▦</span> 캘린더</button>
         <button data-page="game"><span class="nav-icon">●</span> 오목 한 판</button>
       </nav>
-      <div class="sidebar-foot">Flowmate 팀 플래너<br>데이터는 이 브라우저에 저장됩니다.</div>
+      <div class="sidebar-foot">Flowmate 팀 플래너<br>팀 데이터는 실시간 동기화됩니다.</div>
     </aside>
     <main>
       <header class="topbar">
         <div class="crumb">팀 워크스페이스 <span aria-hidden="true">/</span> <strong id="crumb">대시보드</strong></div>
-        <div class="top-right"><span id="today-label"></span><span class="avatar" aria-label="사용자">팀</span></div>
+        <div class="top-right"><span id="today-label"></span><span id="sync-status" class="sync-status hidden">실시간 연결</span><span id="user-label" class="hidden"></span><button id="logout-button" class="button hidden" data-action="logout">로그아웃</button><span id="user-avatar" class="avatar" aria-label="사용자">팀</span></div>
       </header>
       <section class="content" id="app" aria-live="polite"></section>
     </main>
   </div>
   <div id="toast" class="toast hidden" role="status"></div>
+  <script src="config.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
   <script>
     const STORE_KEY = "flowmate-team-planner-v1";
     const pageNames = {
@@ -203,13 +214,19 @@
       const d = String(date.getDate()).padStart(2, "0");
       return `${y}-${m}-${d}`;
     }
-    function loadState() {
-      const raw = localStorage.getItem(STORE_KEY);
-      if (!raw) return structuredClone(seed);
-      const saved = JSON.parse(raw);
-      return { ...structuredClone(seed), ...saved };
-    }
-    let state = loadState();
+    const config = window.FLOWMATE_CONFIG || {};
+    const supabaseUrl = String(config.supabaseUrl || "").trim();
+    const supabaseAnonKey = String(config.supabaseAnonKey || "").trim();
+    const configured = Boolean(supabaseUrl && supabaseAnonKey);
+    let supabaseClient = null;
+    let currentSession = null;
+    let state = structuredClone(seed);
+    let stateReady = false;
+    let loadError = "";
+    let loadingUserId = "";
+    let realtimeChannel = null;
+    let connectionStatus = "";
+    const knownRecords = new Map();
     let activePage = "dashboard";
     let calendarDate = new Date();
     let toastTimer;
@@ -217,13 +234,297 @@
     const escapeHTML = value => String(value ?? "").replace(/[&<>"']/g, char => ({
       "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"
     })[char]);
-    function save() { localStorage.setItem(STORE_KEY, JSON.stringify(state)); }
+    function stableStringify(value) {
+      if (Array.isArray(value)) return `[${value.map(stableStringify).join(",")}]`;
+      if (value && typeof value === "object") {
+        return `{${Object.keys(value).sort().map(key => `${JSON.stringify(key)}:${stableStringify(value[key])}`).join(",")}}`;
+      }
+      return JSON.stringify(value);
+    }
+    function recordId(type, item) {
+      if (type === "kpi" || type === "equipment") return String(item.name);
+      if (type === "attendance") return String(item.id || `${item.date}-${item.in}`);
+      return String(item.id);
+    }
+    function recordsFromState() {
+      const collections = [
+        ["task", state.tasks],
+        ["attendance", state.attendance],
+        ["issue", state.issues],
+        ["kpi", state.kpis],
+        ["equipment", state.equipment],
+        ["event", state.events]
+      ];
+      const records = [];
+      for (const [type, items] of collections) {
+        items.forEach((item, position) => records.push({
+          record_type: type,
+          record_id: recordId(type, item),
+          data: { ...item, _position: position }
+        }));
+      }
+      records.push({
+        record_type: "game",
+        record_id: "shared",
+        data: { game: state.game, gameTurn: state.gameTurn, gameOver: state.gameOver }
+      });
+      return records;
+    }
+    function recordKey(type, id) { return `${type}:${id}`; }
+    function cleanRecordData(data) {
+      const copy = { ...data };
+      delete copy._position;
+      return copy;
+    }
+    function stateFromRows(rows) {
+      const next = structuredClone(seed);
+      const typeToCollection = {
+        task: "tasks", attendance: "attendance", issue: "issues",
+        kpi: "kpis", equipment: "equipment", event: "events"
+      };
+      const grouped = new Map();
+      for (const row of rows) {
+        if (row.record_type === "game") {
+          Object.assign(next, row.data);
+          continue;
+        }
+        const collection = typeToCollection[row.record_type];
+        if (!collection) continue;
+        if (!grouped.has(collection)) grouped.set(collection, []);
+        grouped.get(collection).push(row);
+      }
+      for (const [collection, records] of grouped) {
+        next[collection] = records
+          .sort((a, b) => Number(a.data._position || 0) - Number(b.data._position || 0))
+          .map(row => cleanRecordData(row.data));
+      }
+      return next;
+    }
+    async function upsertRecords(records) {
+      if (!records.length) return null;
+      const rows = records.map(record => ({
+        ...record,
+        updated_by: currentSession.user.id,
+        updated_at: new Date().toISOString()
+      }));
+      const { error } = await supabaseClient
+        .from("planner_records")
+        .upsert(rows, { onConflict: "record_type,record_id" });
+      if (error) return error;
+      for (const row of rows) {
+        knownRecords.set(recordKey(row.record_type, row.record_id), stableStringify(row.data));
+      }
+      return null;
+    }
+    async function save() {
+      if (!stateReady || !currentSession) {
+        notify("로그인 후 팀 데이터를 저장할 수 있어요.");
+        return false;
+      }
+      const changed = recordsFromState().filter(record =>
+        knownRecords.get(recordKey(record.record_type, record.record_id)) !== stableStringify(record.data)
+      );
+      if (!changed.length) return true;
+      try {
+        const error = await upsertRecords(changed);
+        if (error) {
+          console.error("Supabase save failed:", error);
+          notify(`저장 실패: ${error.message}`);
+          await loadWorkspace();
+          return false;
+        }
+        return true;
+      } catch (error) {
+        console.error("Supabase save request failed:", error);
+        notify("서버 연결에 실패해 저장하지 못했어요. 연결 상태를 확인해 주세요.");
+        await loadWorkspace();
+        return false;
+      }
+    }
     function notify(message) {
       const toast = document.getElementById("toast");
       toast.textContent = message;
       toast.classList.remove("hidden");
       clearTimeout(toastTimer);
       toastTimer = setTimeout(() => toast.classList.add("hidden"), 2400);
+    }
+    function setupPage(errorMessage = "") {
+      return `${heading("실시간 연결 설정", "팀 데이터를 여러 기기에서 함께 사용하려면 Supabase 프로젝트 설정이 필요합니다.")}
+        ${card("초기 설정", `${errorMessage ? `<div class="auth-message">${escapeHTML(errorMessage)}</div>` : ""}
+          <ol style="color:#56627a;font-size:12px;line-height:1.9;padding-left:20px">
+          <li>저장소의 <a href="./supabase/schema.sql" target="_blank" rel="noreferrer">supabase/schema.sql</a> 내용을 Supabase SQL Editor에서 실행합니다.</li>
+          <li><code>config.js</code>에 Project URL과 anon/publishable key를 입력합니다. <strong>service_role 키는 입력하지 마세요.</strong></li>
+          <li>페이지를 새로고침한 뒤 초대된 이메일과 비밀번호로 로그인합니다.</li>
+        </ol><div class="auth-message">설정을 마치면 업무, 근태, KPI, 캘린더 변경 사항이 팀원 기기에 실시간으로 동기화됩니다.</div>`)}
+      `;
+    }
+    function loginPage() {
+      return `${heading("팀 플래너 로그인", "초대된 팀 계정으로 로그인하세요.")}
+        <section class="card auth-panel"><h1>다시 오신 것을 환영합니다</h1>
+          <p>팀 데이터는 로그인한 팀원에게만 표시됩니다. 계정은 Supabase 관리자에게 초대받아야 합니다.</p>
+          ${loadError ? `<div class="auth-message">${escapeHTML(loadError)}</div>` : ""}
+          <form id="login-form" class="auth-form">
+            <label>이메일<input class="field" type="email" name="email" autocomplete="username" required></label>
+            <label>비밀번호<input class="field" type="password" name="password" autocomplete="current-password" required></label>
+            <button class="button primary" type="submit">로그인</button>
+          </form>
+        </section>`;
+    }
+    function loadingPage() {
+      return `${heading("팀 데이터 연결 중", "Supabase에서 최신 데이터를 불러오고 있습니다.")}
+        ${card("연결 상태", loadError
+          ? `<div class="auth-message">${escapeHTML(loadError)}</div><button class="button" data-action="retry-sync" style="margin-top:12px">다시 시도</button>`
+          : `<p style="color:var(--muted);font-size:12px">잠시만 기다려 주세요.</p>`)}`;
+    }
+    function updateConnectionStatus(status) {
+      connectionStatus = status;
+      const element = document.getElementById("sync-status");
+      if (!element) return;
+      element.classList.toggle("hidden", !stateReady);
+      element.textContent = status === "SUBSCRIBED" ? "실시간 연결" : "재연결 중";
+      element.title = status;
+      if (status === "CHANNEL_ERROR" || status === "TIMED_OUT") {
+        notify("실시간 연결이 끊겼습니다. 자동으로 다시 연결을 시도합니다.");
+      }
+    }
+    function applyRealtimeChange(payload) {
+      const deleted = payload.eventType === "DELETE";
+      const row = deleted ? payload.old : payload.new;
+      if (!row || !row.record_type || !row.record_id) return;
+      const type = row.record_type;
+      const id = String(row.record_id);
+      const key = recordKey(type, id);
+      const alreadyApplied = !deleted && knownRecords.get(key) === stableStringify(row.data);
+      if (deleted) knownRecords.delete(key);
+      else knownRecords.set(key, stableStringify(row.data));
+      if (alreadyApplied) return;
+      if (type === "game") {
+        if (deleted) {
+          state.game = Array(225).fill(0);
+          state.gameTurn = 1;
+          state.gameOver = false;
+        } else Object.assign(state, row.data);
+      } else {
+        const collections = {
+          task: state.tasks, attendance: state.attendance, issue: state.issues,
+          kpi: state.kpis, equipment: state.equipment, event: state.events
+        };
+        const collection = collections[type];
+        if (!collection) return;
+        const existingIndex = collection.findIndex(item => recordId(type, item) === id);
+        if (existingIndex >= 0) collection.splice(existingIndex, 1);
+        if (!deleted) {
+          const item = cleanRecordData(row.data);
+          const position = Math.max(0, Math.min(Number(row.data._position) || 0, collection.length));
+          collection.splice(position, 0, item);
+        }
+      }
+      render();
+    }
+    async function loadWorkspace() {
+      if (!supabaseClient || !currentSession) return;
+      const userId = currentSession.user.id;
+      if (loadingUserId === userId) return;
+      loadingUserId = userId;
+      stateReady = false;
+      loadError = "";
+      render();
+      try {
+        const { data, error } = await supabaseClient
+          .from("planner_records")
+          .select("record_type,record_id,data,updated_by")
+          .order("record_type")
+          .order("record_id");
+        if (error) throw error;
+        let rows = data || [];
+        if (rows.length === 0) {
+          const legacy = localStorage.getItem(STORE_KEY);
+          state = legacy
+            ? { ...structuredClone(seed), ...JSON.parse(legacy) }
+            : structuredClone(seed);
+          const initialRecords = recordsFromState();
+          const saveError = await upsertRecords(initialRecords);
+          if (saveError) throw saveError;
+          rows = initialRecords.map(record => ({ ...record, updated_by: userId }));
+        } else {
+          state = stateFromRows(rows);
+          for (const row of rows) {
+            knownRecords.set(recordKey(row.record_type, row.record_id), stableStringify(row.data));
+          }
+        }
+        stateReady = true;
+        loadError = "";
+        if (realtimeChannel) await supabaseClient.removeChannel(realtimeChannel);
+        realtimeChannel = supabaseClient
+          .channel("flowmate-team-records")
+          .on("postgres_changes", { event: "*", schema: "public", table: "planner_records" }, applyRealtimeChange)
+          .subscribe(updateConnectionStatus);
+        render();
+      } catch (error) {
+        console.error("Could not load team data:", error);
+        loadError = error.message || "팀 데이터를 불러오지 못했습니다.";
+        stateReady = false;
+        render();
+      } finally {
+        loadingUserId = "";
+      }
+    }
+    function handleSessionChange(session) {
+      const previousUserId = currentSession?.user.id;
+      currentSession = session;
+      loadError = "";
+      if (!session) {
+        stateReady = false;
+        knownRecords.clear();
+        state = structuredClone(seed);
+        if (realtimeChannel && supabaseClient) void supabaseClient.removeChannel(realtimeChannel);
+        realtimeChannel = null;
+        render();
+        return;
+      }
+      if (previousUserId !== session.user.id || !stateReady) {
+        stateReady = false;
+        render();
+        void loadWorkspace();
+      } else render();
+    }
+    async function initialize() {
+      document.getElementById("today-label").textContent = new Intl.DateTimeFormat("ko-KR", {
+        year: "numeric", month: "long", day: "numeric", weekday: "short"
+      }).format(new Date());
+      if (!configured) { render(); return; }
+      if (!window.supabase || typeof window.supabase.createClient !== "function") {
+        loadError = "Supabase 라이브러리를 불러오지 못했습니다. 인터넷 연결을 확인하고 새로고침해 주세요.";
+        render();
+        return;
+      }
+      try {
+        const url = new URL(supabaseUrl);
+        if (url.protocol !== "https:" && url.hostname !== "localhost") throw new Error("Project URL은 HTTPS 주소여야 합니다.");
+        supabaseClient = window.supabase.createClient(supabaseUrl, supabaseAnonKey);
+      } catch (error) {
+        loadError = `Supabase 설정을 확인해 주세요: ${error.message}`;
+        render();
+        return;
+      }
+      let sessionResult;
+      try {
+        sessionResult = await supabaseClient.auth.getSession();
+      } catch (error) {
+        loadError = `로그인 정보를 확인하지 못했습니다: ${error.message}`;
+        render();
+        return;
+      }
+      const { data, error } = sessionResult;
+      if (error) {
+        loadError = `로그인 정보를 확인하지 못했습니다: ${error.message}`;
+        render();
+        return;
+      }
+      currentSession = data.session;
+      if (currentSession) await loadWorkspace();
+      supabaseClient.auth.onAuthStateChange((_event, session) => handleSessionChange(session));
+      render();
     }
     function heading(title, description, action = "") {
       return `<div class="page-heading"><div><h1>${title}</h1><div class="subheading">${description}</div></div>${action}</div>`;
@@ -340,8 +641,21 @@
       `;
     }
     function render() {
+      document.getElementById("navigation").classList.toggle("hidden", !currentSession || !stateReady);
+      const userLabel = document.getElementById("user-label");
+      userLabel.textContent = currentSession?.user.email || "";
+      userLabel.classList.toggle("hidden", !currentSession);
+      document.getElementById("logout-button").classList.toggle("hidden", !currentSession);
+      document.getElementById("user-avatar").textContent = currentSession?.user.email?.slice(0, 1).toUpperCase() || "팀";
+      const syncStatus = document.getElementById("sync-status");
+      syncStatus.classList.toggle("hidden", !stateReady);
+      syncStatus.textContent = connectionStatus === "SUBSCRIBED" ? "실시간 연결" : "연결 중";
       document.getElementById("crumb").textContent = pageNames[activePage];
       document.querySelectorAll("#navigation [data-page]").forEach(button => button.classList.toggle("active", button.dataset.page === activePage));
+      if (!configured) { app.innerHTML = setupPage(); return; }
+      if (!supabaseClient) { app.innerHTML = setupPage(loadError); return; }
+      if (!currentSession) { app.innerHTML = loginPage(); return; }
+      if (!stateReady) { app.innerHTML = loadingPage(); return; }
       app.innerHTML = ({
         dashboard, tasks: tasksPage, attendance: attendancePage, issues: issuesPage,
         kpi: kpiPage, yield: yieldPage, calendar: calendarPage, game: gamePage
@@ -369,27 +683,40 @@
         return count >= 5;
       });
     }
-    document.addEventListener("click", event => {
+    document.addEventListener("click", async event => {
       const pageButton = event.target.closest("[data-page]");
       if (pageButton) { setPage(pageButton.dataset.page); return; }
       const button = event.target.closest("[data-action]");
       if (!button) return;
       const { action, id, index } = button.dataset;
       if (action === "focus-task") { document.querySelector('[name="title"]')?.focus(); return; }
+      if (action === "logout") {
+        try {
+          const { error } = await supabaseClient.auth.signOut();
+          if (error) notify(`로그아웃 실패: ${error.message}`);
+        } catch (error) {
+          notify(`로그아웃 요청 실패: ${error.message}`);
+        }
+        return;
+      }
+      if (action === "retry-sync") { await loadWorkspace(); return; }
       if (action === "clock-in") {
-        state.attendance.push({ date: localDate(new Date()), in: timeNow(), out: "" });
-        save(); render(); notify("출근 시간을 기록했어요."); return;
+        state.attendance.push({ id: String(Date.now()), date: localDate(new Date()), in: timeNow(), out: "" });
+        if (await save()) notify("출근 시간을 기록했어요.");
+        render(); return;
       }
       if (action === "clock-out") {
         const record = state.attendance.find(item => item.date === localDate(new Date()) && item.in && !item.out);
         if (!record) { notify("퇴근할 근무 기록을 찾지 못했어요."); return; }
-        record.out = timeNow(); save(); render(); notify("퇴근 시간을 기록했어요."); return;
+        record.out = timeNow();
+        if (await save()) notify("퇴근 시간을 기록했어요.");
+        render(); return;
       }
       if (action === "resolve-issue") {
         const issue = state.issues.find(item => item.id === id);
         if (!issue) return;
         issue.status = issue.status === "완료" ? "확인 필요" : "완료";
-        save(); render(); return;
+        await save(); render(); return;
       }
       if (action === "add-event") {
         const title = window.prompt("일정 이름을 입력하세요.");
@@ -400,7 +727,8 @@
         if (date === null) return;
         if (!/^\d{4}-\d{2}-\d{2}$/.test(date) || Number.isNaN(new Date(`${date}T00:00:00`).getTime())) { notify("날짜를 YYYY-MM-DD 형식으로 입력해 주세요."); return; }
         state.events.push({ id: String(Date.now()), title: cleanTitle, date });
-        save(); render(); notify("일정을 추가했어요."); return;
+        if (await save()) notify("일정을 추가했어요.");
+        render(); return;
       }
       if (action === "prev-month" || action === "next-month") {
         calendarDate.setDate(1);
@@ -409,7 +737,7 @@
       }
       if (action === "reset-game") {
         state.game = Array(225).fill(0); state.gameTurn = 1; state.gameOver = false;
-        save(); render(); return;
+        await save(); render(); return;
       }
       if (action === "play-stone") {
         const cell = Number(index);
@@ -417,10 +745,10 @@
         state.game[cell] = state.gameTurn;
         if (wins(cell, state.gameTurn)) state.gameOver = true;
         else state.gameTurn = state.gameTurn === 1 ? 2 : 1;
-        save(); render(); return;
+        await save(); render(); return;
       }
     });
-    document.addEventListener("change", event => {
+    document.addEventListener("change", async event => {
       const field = event.target;
       const { action, id, index } = field.dataset;
       if (action === "task-status") {
@@ -433,17 +761,30 @@
         const item = state.equipment[Number(index)];
         if (item) item[action === "yield-input" ? "input" : "output"] = Math.max(0, Number(field.value));
       } else return;
-      save(); render();
+      await save(); render();
     });
-    document.addEventListener("submit", event => {
-      if (event.target.id === "task-form") {
+    document.addEventListener("submit", async event => {
+      if (event.target.id === "login-form") {
+        event.preventDefault();
+        const data = new FormData(event.target);
+        try {
+          const { error } = await supabaseClient.auth.signInWithPassword({
+            email: String(data.get("email") || "").trim(),
+            password: String(data.get("password") || "")
+          });
+          if (error) notify(`로그인 실패: ${error.message}`);
+        } catch (error) {
+          notify(`로그인 요청 실패: ${error.message}`);
+        }
+      } else if (event.target.id === "task-form") {
         event.preventDefault();
         const data = new FormData(event.target);
         const title = String(data.get("title") || "").trim();
         const owner = String(data.get("owner") || "").trim();
         if (!title || !owner) { notify("업무 이름과 담당자를 입력해 주세요."); return; }
         state.tasks.unshift({ id: String(Date.now()), title, owner, due: String(data.get("due") || ""), status: "대기" });
-        save(); render(); notify("업무를 등록했어요.");
+        if (await save()) notify("업무를 등록했어요.");
+        render();
       } else if (event.target.id === "issue-form") {
         event.preventDefault();
         const data = new FormData(event.target);
@@ -451,11 +792,11 @@
         const owner = String(data.get("owner") || "").trim();
         if (!title || !owner) { notify("이슈 내용과 담당자를 입력해 주세요."); return; }
         state.issues.unshift({ id: String(Date.now()), title, owner, priority: String(data.get("priority")), status: "확인 필요" });
-        save(); render(); notify("이슈를 등록했어요.");
+        if (await save()) notify("이슈를 등록했어요.");
+        render();
       }
     });
-    document.getElementById("today-label").textContent = new Intl.DateTimeFormat("ko-KR", { year: "numeric", month: "long", day: "numeric", weekday: "short" }).format(new Date());
-    render();
+    void initialize();
   </script>
 </body>
 </html>

@@ -1,15 +1,28 @@
 # Flowmate Team Planner
 
-A lightweight Korean team-planning dashboard for weekly tasks, attendance, ESHG issues, KPI tracking, equipment yield, calendar events, and a two-player Gomoku game.
+Korean team planner for weekly tasks, attendance, ESHG issues, KPI tracking, equipment yield, calendar events, and a shared Gomoku board.
 
-## Run
+## Supabase setup
 
-Open `index.html` in a modern browser. No build step or external packages are required.
+The app uses Supabase Auth, Postgres, and Realtime. Each repository deployment is one shared team.
 
-## Data
+1. Create a Supabase project.
+2. In **SQL Editor**, run [`supabase/schema.sql`](./supabase/schema.sql).
+3. In **Authentication → Users**, create an email/password account for each team member. Keep public sign-ups disabled.
+4. Add each created user to `team_members` from the SQL Editor. Replace the email for each user:
 
-The app saves records in the current browser's `localStorage`. Data is not shared between users or devices. Use the browser's site-data controls to clear the sample and saved data.
+   ```sql
+   insert into public.team_members (user_id, email)
+   select id, email from auth.users where email = 'person@example.com'
+   on conflict (user_id) do update set email = excluded.email;
+   ```
 
-## Publish with GitHub Pages
+5. In [`config.js`](./config.js), set `supabaseUrl` and `supabaseAnonKey` using the project's API URL and **anon/publishable** key.
+   Never put a `service_role` or secret key in this public repository. Row-level security in the SQL schema restricts data to `team_members`.
+6. Commit `config.js` and wait for GitHub Pages to redeploy. Sign in with an invited account.
 
-In the repository settings, open **Pages**, select the `main` branch and `/ (root)` as the publishing source, then save. GitHub Pages will publish `index.html`.
+The first team member to sign in initializes the shared planner. If that browser has older local planner data, it is imported; otherwise the sample data is used. Later changes are stored in Supabase and broadcast to connected team members.
+
+## GitHub Pages
+
+In repository **Settings → Pages**, choose **Deploy from a branch**, select `main` and `/(root)`, then save.
