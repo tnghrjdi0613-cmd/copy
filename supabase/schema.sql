@@ -5,6 +5,9 @@ create table if not exists public.team_members (
 );
 
 alter table public.team_members enable row level security;
+grant usage on schema public to authenticated;
+revoke all on public.team_members from anon, authenticated;
+grant select on public.team_members to authenticated;
 drop policy if exists "Members can read own membership" on public.team_members;
 create policy "Members can read own membership"
   on public.team_members for select
@@ -21,6 +24,8 @@ create table if not exists public.planner_records (
 );
 
 alter table public.planner_records enable row level security;
+revoke all on public.planner_records from anon;
+grant select, insert, update, delete on public.planner_records to authenticated;
 drop policy if exists "Team members can read planner records" on public.planner_records;
 drop policy if exists "Team members can add planner records" on public.planner_records;
 drop policy if exists "Team members can update planner records" on public.planner_records;
